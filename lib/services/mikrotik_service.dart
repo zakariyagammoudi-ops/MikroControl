@@ -1,5 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
-import 'package:http/http.dart' as http;
+import 'dart:io';
 
 class ConnectedDevice {
   final String name;
@@ -37,6 +38,115 @@ class RouterLiveStatus {
   });
 }
 
+class _RouterOsV6Client {
+  final String host;
+  final int port;
+  Socket? _socket;
+  final List<int> _buffer = [];
+  Completer<void>? _dataAvailable;
+
+  _RouterOsV6Client(this.host, {this.port = 8728});
+
+  Future<bool> connectAndLogin(String user, String pass) async {
+    try {
+      _socket = await Socket.connect(host, port, timeout: const Duration(seconds: 4));
+      _socket!.listen(
+        (data) {
+          _buffer.addAll(data);
+          if (_dataAvailable != null && !_dataAvailable!.isCompleted) {
+            _dataAvailable!.complete();
+          }
+        },
+        onError: (_) {},
+        onDone: () {},
+      );
+
+      final res = await sendCommand(['/login', '=name=$user', '=password=$pass']);
+      return res.any((s) => s.contains('!done'));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<List<List<String>>> sendCommand(List<String> words) async {
+    if (_socket == null) return [];
+    final bytes = <int>[];
+    for (final w in words) {
+      final encoded = utf8.encode(w);
+      bytes.addAll(_encodeLength(encoded.length));
+      bytes.addAll(encoded);
+    }
+    bytes.add(0);
+    _socket!.add(bytes);
+    await _socket!.flush();
+
+    final sentences = <List<String>>[];
+    while (true) {
+      final sentence = await _readSentence();
+      if (sentence.isEmpty) break;
+      sentences.add(sentence);
+      if (sentence.contains('!done') || sentence.contains('!trap') || sentence.contains('!fatal')) {
+        break;
+      }
+    }
+    return sentences;
+  }
+
+  Future<List<String>> _readSentence() async {
+    final words = <String>[];
+    while (true) {
+      final len = await _readLength();
+      if (len == 0) break;
+      await _ensureBytes(len);
+      final wordBytes = _buffer.sublist(0, len);
+      _buffer.removeRange(0, len);
+      words.add(utf8.decode(wordBytes, allowMalformed: true));
+    }
+    return words;
+  }
+
+  Future<int> _readLength() async {
+    await _ensureBytes(1);
+    int b = _buffer.removeAt(0);
+    if ((b & 0x80) == 0x00) return b;
+    if ((b & 0xC0) == 0x80) {
+      await _ensureBytes(1);
+      return ((b & 0x3F) << 8) + _buffer.removeAt(0);
+    }
+    if ((b & 0xE0) == 0xC0) {
+      await _ensureBytes(2);
+      return ((b & 0x1F) << 16) + (_buffer.removeAt(0) << 8) + _buffer.removeAt(0);
+    }
+    if ((b & 0xF0) == 0xE0) {
+      await _ensureBytes(3);
+      return ((b & 0x0F) << 24) + (_buffer.removeAt(0) << 16) + (_buffer.removeAt(0) << 8) + _buffer.removeAt(0);
+    }
+    await _ensureBytes(4);
+    return (_buffer.removeAt(0) << 24) + (_buffer.removeAt(0) << 16) + (_buffer.removeAt(0) << 8) + _buffer.removeAt(0);
+  }
+
+  Future<void> _ensureBytes(int count) async {
+    while (_buffer.length < count) {
+      _dataAvailable = Completer<void>();
+      await _dataAvailable!.future.timeout(const Duration(seconds: 5));
+    }
+  }
+
+  List<int> _encodeLength(int len) {
+    if (len < 0x80) return [len];
+    if (len < 0x4000) return [(len >> 8) | 0x80, len & 0xFF];
+    if (len < 0x200000) return [(len >> 16) | 0xC0, (len >> 8) & 0xFF, len & 0xFF];
+    if (len < 0x10000000) return [(len >> 24) | 0xE0, (len >> 16) & 0xFF, (len >> 8) & 0xFF, len & 0xFF];
+    return [0xF0, (len >> 24) & 0xFF, (len >> 16) & 0xFF, (len >> 8) & 0xFF, len & 0xFF];
+  }
+
+  void close() {
+    try {
+      _socket?.destroy();
+    } catch (_) {}
+  }
+}
+
 class MikroTikService {
   final String ip;
   final String username;
@@ -50,57 +160,46 @@ class MikroTikService {
     this.isDemoMode = false,
   });
 
-  Map<String, String> get _headers {
-    final basicAuth = 'Basic ${base64Encode(utf8.encode('$username:$password'))}';
-    return {
-      'Authorization': basicAuth,
-      'Content-Type': 'application/json',
-    };
-  }
-
   Future<bool> runRouterScript(String scriptBody) async {
     if (isDemoMode) {
       await Future.delayed(const Duration(milliseconds: 400));
       return true;
     }
+    final client = _RouterOsV6Client(ip);
     try {
-      await http.post(
-        Uri.parse('http://$ip/rest/system/script/remove'),
-        headers: _headers,
-        body: jsonEncode({'.id': 'mikrocontrol_cmd'}),
-      ).timeout(const Duration(seconds: 4));
-    } catch (_) {}
+      if (!await client.connectAndLogin(username, password)) return false;
 
-    try {
-      final addRes = await http.post(
-        Uri.parse('http://$ip/rest/system/script/add'),
-        headers: _headers,
-        body: jsonEncode({
-          'name': 'mikrocontrol_cmd',
-          'source': scriptBody,
-        }),
-      ).timeout(const Duration(seconds: 6));
+      final existing = await client.sendCommand(['/system/script/print', '?name=mikrocontrol_cmd']);
+      for (final s in existing) {
+        final idAttr = s.firstWhere((w) => w.startsWith('=.id='), orElse: () => '');
+        if (idAttr.isNotEmpty) {
+          await client.sendCommand(['/system/script/remove', idAttr]);
+        }
+      }
 
-      if (addRes.statusCode != 200 && addRes.statusCode != 201) return false;
+      await client.sendCommand([
+        '/system/script/add',
+        '=name=mikrocontrol_cmd',
+        '=source=$scriptBody',
+      ]);
 
-      await http.post(
-        Uri.parse('http://$ip/rest/system/script/run'),
-        headers: _headers,
-        body: jsonEncode({'.id': 'mikrocontrol_cmd'}),
-      ).timeout(const Duration(seconds: 6));
-
-      await http.post(
-        Uri.parse('http://$ip/rest/system/script/remove'),
-        headers: _headers,
-        body: jsonEncode({'.id': 'mikrocontrol_cmd'}),
-      );
+      final added = await client.sendCommand(['/system/script/print', '?name=mikrocontrol_cmd']);
+      for (final s in added) {
+        final idAttr = s.firstWhere((w) => w.startsWith('=.id='), orElse: () => '');
+        if (idAttr.isNotEmpty) {
+          await client.sendCommand(['/system/script/run', idAttr]);
+          await client.sendCommand(['/system/script/remove', idAttr]);
+          break;
+        }
+      }
       return true;
     } catch (_) {
       return false;
+    } finally {
+      client.close();
     }
   }
 
-  /// 1. قراءة الحالة الحقيقية للراوتر والخطين والبنج والتذبذب
   Future<RouterLiveStatus> fetchLiveStatus() async {
     if (isDemoMode) {
       return RouterLiveStatus(
@@ -114,82 +213,62 @@ class MikroTikService {
       );
     }
 
+    final client = _RouterOsV6Client(ip);
     try {
-      // فحص حالة المنافذ ether1 و ether2
-      final ifRes = await http
-          .get(Uri.parse('http://$ip/rest/interface'), headers: _headers)
-          .timeout(const Duration(seconds: 4));
-
-      if (ifRes.statusCode != 200) {
-        return RouterLiveStatus(
-          isConnected: false,
-          wan1Up: false,
-          wan2Up: false,
-          pingMs: 0,
-          jitterMs: 0,
-          rxMbps: 0,
-          txMbps: 0,
-        );
+      if (!await client.connectAndLogin(username, password)) {
+        return RouterLiveStatus(isConnected: false, wan1Up: false, wan2Up: false, pingMs: 0, jitterMs: 0, rxMbps: 0, txMbps: 0);
       }
 
-      final List interfaces = jsonDecode(ifRes.body);
       bool wan1 = false;
       bool wan2 = false;
-      for (var item in interfaces) {
-        if (item['name'] == 'ether1') wan1 = item['running'] == 'true' || item['running'] == true;
-        if (item['name'] == 'ether2') wan2 = item['running'] == 'true' || item['running'] == true;
+      final ifSentences = await client.sendCommand(['/interface/print']);
+      for (final s in ifSentences) {
+        final name = s.firstWhere((w) => w.startsWith('=name='), orElse: () => '').replaceFirst('=name=', '');
+        final running = s.firstWhere((w) => w.startsWith('=running='), orElse: () => '').replaceFirst('=running=', '');
+        if (name == 'ether1') wan1 = running == 'true';
+        if (name == 'ether2') wan2 = running == 'true';
       }
 
-      // قياس السرعة اللحظية من ether1 أو ether2
       double rxMbps = 0;
       double txMbps = 0;
-      try {
-        final monRes = await http.post(
-          Uri.parse('http://$ip/rest/interface/monitor-traffic'),
-          headers: _headers,
-          body: jsonEncode({'interface': wan1 ? 'ether1' : 'ether2', 'once': ''}),
-        ).timeout(const Duration(seconds: 3));
-        if (monRes.statusCode == 200) {
-          final List monData = jsonDecode(monRes.body);
-          if (monData.isNotEmpty) {
-            final rxBits = double.tryParse(monData[0]['rx-bits-per-second']?.toString() ?? '0') ?? 0;
-            final txBits = double.tryParse(monData[0]['tx-bits-per-second']?.toString() ?? '0') ?? 0;
-            rxMbps = double.parse((rxBits / 1000000).toStringAsFixed(2));
-            txMbps = double.parse((txBits / 1000000).toStringAsFixed(2));
-          }
+      final monSentences = await client.sendCommand([
+        '/interface/monitor-traffic',
+        '=interface=${wan1 ? 'ether1' : 'ether2'}',
+        '=once=',
+      ]);
+      for (final s in monSentences) {
+        final rxStr = s.firstWhere((w) => w.startsWith('=rx-bits-per-second='), orElse: () => '').replaceFirst('=rx-bits-per-second=', '');
+        final txStr = s.firstWhere((w) => w.startsWith('=tx-bits-per-second='), orElse: () => '').replaceFirst('=tx-bits-per-second=', '');
+        if (rxStr.isNotEmpty) {
+          rxMbps = double.parse(((double.tryParse(rxStr) ?? 0) / 1000000).toStringAsFixed(2));
+          txMbps = double.parse(((double.tryParse(txStr) ?? 0) / 1000000).toStringAsFixed(2));
         }
-      } catch (_) {}
+      }
 
-      // قياس البنج والتذبذب الحقيقي إلى 8.8.8.8
       int avgPing = 0;
       int jitter = 0;
-      try {
-        final pingRes = await http.post(
-          Uri.parse('http://$ip/rest/ping'),
-          headers: _headers,
-          body: jsonEncode({'address': '8.8.8.8', 'count': '4'}),
-        ).timeout(const Duration(seconds: 5));
-        if (pingRes.statusCode == 200) {
-          final List pings = jsonDecode(pingRes.body);
-          List<int> times = [];
-          for (var p in pings) {
-            final tStr = p['time']?.toString() ?? '';
-            if (tStr.contains('ms')) {
-              final numPart = double.tryParse(tStr.replaceAll(RegExp(r'[^0-9.]'), '')) ?? 0;
-              if (numPart > 0) times.add(numPart.round());
-            }
-          }
-          if (times.isNotEmpty) {
-            avgPing = (times.reduce((a, b) => a + b) / times.length).round();
-            final maxP = times.reduce((a, b) => a > b ? a : b);
-            final minP = times.reduce((a, b) => a < b ? a : b);
-            jitter = maxP - minP;
-          } else {
-            avgPing = 2000;
-            jitter = 999;
-          }
+      final pingSentences = await client.sendCommand([
+        '/ping',
+        '=address=8.8.8.8',
+        '=count=3',
+      ]);
+      List<int> times = [];
+      for (final s in pingSentences) {
+        final timeStr = s.firstWhere((w) => w.startsWith('=time='), orElse: () => '').replaceFirst('=time=', '');
+        if (timeStr.isNotEmpty) {
+          final ms = double.tryParse(timeStr.replaceAll(RegExp(r'[^0-9.]'), '')) ?? 0;
+          if (ms > 0) times.add(ms.round());
         }
-      } catch (_) {}
+      }
+      if (times.isNotEmpty) {
+        avgPing = (times.reduce((a, b) => a + b) / times.length).round();
+        final maxP = times.reduce((a, b) => a > b ? a : b);
+        final minP = times.reduce((a, b) => a < b ? a : b);
+        jitter = maxP - minP;
+      } else {
+        avgPing = 2000;
+        jitter = 999;
+      }
 
       return RouterLiveStatus(
         isConnected: true,
@@ -201,57 +280,37 @@ class MikroTikService {
         txMbps: txMbps,
       );
     } catch (_) {
-      return RouterLiveStatus(
-        isConnected: false,
-        wan1Up: false,
-        wan2Up: false,
-        pingMs: 0,
-        jitterMs: 0,
-        rxMbps: 0,
-        txMbps: 0,
-      );
+      return RouterLiveStatus(isConnected: false, wan1Up: false, wan2Up: false, pingMs: 0, jitterMs: 0, rxMbps: 0, txMbps: 0);
+    } finally {
+      client.close();
     }
   }
 
-  /// 2. جلب الأجهزة الحقيقية المتصلة ومعرفة التطبيق المفتوح على كل جهاز بدقة
   Future<List<ConnectedDevice>> fetchConnectedDevices() async {
-    if (isDemoMode) {
-      return [];
-    }
+    if (isDemoMode) return [];
+    final client = _RouterOsV6Client(ip);
     try {
-      final leaseRes = await http
-          .get(Uri.parse('http://$ip/rest/ip/dhcp-server/lease'), headers: _headers)
-          .timeout(const Duration(seconds: 5));
-      if (leaseRes.statusCode != 200) return [];
+      if (!await client.connectAndLogin(username, password)) return [];
 
-      final List leases = jsonDecode(leaseRes.body);
-
-      // جلب الاتصالات النشطة لمعرفة التطبيق المفتوح لكل IP
-      List connections = [];
-      try {
-        final connRes = await http
-            .get(Uri.parse('http://$ip/rest/ip/firewall/connection'), headers: _headers)
-            .timeout(const Duration(seconds: 5));
-        if (connRes.statusCode == 200) {
-          connections = jsonDecode(connRes.body);
-        }
-      } catch (_) {}
+      final leaseSentences = await client.sendCommand(['/ip/dhcp-server/lease/print']);
+      final connSentences = await client.sendCommand(['/ip/firewall/connection/print']);
 
       List<ConnectedDevice> devices = [];
-      for (var l in leases) {
-        if (l['status'] != 'bound') continue;
-        final devIp = l['address']?.toString() ?? '';
-        final devMac = l['mac-address']?.toString() ?? '';
-        final hostName = (l['host-name']?.toString().isNotEmpty == true)
-            ? l['host-name'].toString()
-            : 'جهاز غير مسمى';
+      for (final s in leaseSentences) {
+        final status = s.firstWhere((w) => w.startsWith('=status='), orElse: () => '').replaceFirst('=status=', '');
+        if (status != 'bound') continue;
+
+        final devIp = s.firstWhere((w) => w.startsWith('=address='), orElse: () => '').replaceFirst('=address=', '');
+        final devMac = s.firstWhere((w) => w.startsWith('=mac-address='), orElse: () => '').replaceFirst('=mac-address=', '');
+        var hostName = s.firstWhere((w) => w.startsWith('=host-name='), orElse: () => '').replaceFirst('=host-name=', '');
+        if (hostName.isEmpty) hostName = 'جهاز متصل';
 
         String detectedApp = 'خامل / تصفح عام';
-        for (var c in connections) {
-          final src = c['src-address']?.toString() ?? '';
+        for (final c in connSentences) {
+          final src = c.firstWhere((w) => w.startsWith('=src-address='), orElse: () => '').replaceFirst('=src-address=', '');
           if (!src.startsWith('$devIp:')) continue;
-          final dst = c['dst-address']?.toString() ?? '';
-          final proto = c['protocol']?.toString() ?? '';
+          final dst = c.firstWhere((w) => w.startsWith('=dst-address='), orElse: () => '').replaceFirst('=dst-address=', '');
+          final proto = c.firstWhere((w) => w.startsWith('=protocol='), orElse: () => '').replaceFirst('=protocol=', '');
 
           if (proto == 'udp' && (dst.contains(':7') || dst.contains(':10') || dst.contains(':17') || dst.contains(':30'))) {
             detectedApp = 'ألعاب أونلاين (PUBG / FreeFire)';
@@ -272,16 +331,17 @@ class MikroTikService {
       return devices;
     } catch (_) {
       return [];
+    } finally {
+      client.close();
     }
   }
 
-  /// 3. تطبيق الحصة اليومية (Daily Quota بالجيجابايت) على جهاز محدد
   Future<bool> applyDeviceDailyQuota({
     required String targetIp,
     required String deviceName,
     required int quotaGb,
   }) async {
-    final quotaBytes = quotaGb * 1073741824; // تحويل GB إلى Bytes
+    final quotaBytes = quotaGb * 1073741824;
     final queueName = 'MC-Quota-${targetIp.replaceAll('.', '-')}';
 
     final script = '''
@@ -289,10 +349,8 @@ class MikroTikService {
 /system scheduler remove [find name="Watch-$queueName"]
 /system scheduler remove [find name="Reset-$queueName"]
 
-# إنشاء طابور مراقبة استهلاك الجهاز
 /queue simple add name="$queueName" target="$targetIp/32" max-limit=50M/50M comment="MikroControl-Quota-$deviceName"
 
-# فحص الاستهلاك كل دقيقة: إذا تجاوز الحصة تنخفض سرعته إلى 256k
 /system scheduler add name="Watch-$queueName" interval=1m on-event={
   :local bytesStr [/queue simple get [find name="$queueName"] bytes]
   :local slashPos [:find \$bytesStr "/"]
@@ -302,7 +360,6 @@ class MikroTikService {
   }
 }
 
-# إعادة السرعة وتصفير العداد تلقائياً كل يوم الساعة 12:00 ليلاً
 /system scheduler add name="Reset-$queueName" start-time=00:00:00 interval=1d on-event={
   /queue simple reset-counters [find name="$queueName"]
   /queue simple set [find name="$queueName"] max-limit=50M/50M
@@ -311,7 +368,6 @@ class MikroTikService {
     return runRouterScript(script);
   }
 
-  /// 4. تثبيت البنج على 20ms مهما تغيرت السرعة (CAKE + عزل الألعاب)
   Future<bool> applyGamingPingOptimization({
     required int downloadMbps,
     required int uploadMbps,
@@ -324,10 +380,9 @@ class MikroTikService {
     final script = '''
 /ip firewall mangle remove [find comment~"MikroControl-Game"]
 /queue tree remove [find comment~"MikroControl-QoS"]
-/queue type remove [find name="cake-dl" or name="cake-ul"]
+/queue type remove [find name="mc-sfq"]
 
-/queue type add name="cake-dl" kind=cake cake-bandwidth=${dlLimit}M cake-diffserv=diffserv4 cake-flowmode=dual-dsthost cake-nat=yes cake-ack-filter=filter
-/queue type add name="cake-ul" kind=cake cake-bandwidth=${ulLimit}M cake-diffserv=diffserv4 cake-flowmode=dual-srchost cake-nat=yes cake-ack-filter=filter
+/queue type add name="mc-sfq" kind=sfq sfq-perturb=5 sfq-allot=1514
 
 /ip firewall mangle add chain=forward protocol=udp dst-port=7000-8000,10000-20000,30000-45000 action=mark-connection new-connection-mark=game-conn passthrough=yes comment="MikroControl-Game"
 /ip firewall mangle add chain=forward connection-mark=game-conn action=mark-packet new-packet-mark=game-pkt passthrough=no comment="MikroControl-Game"
@@ -335,13 +390,13 @@ class MikroTikService {
 /ip firewall mangle add chain=forward protocol=tcp tcp-flags=ack packet-size=0-128 action=mark-packet new-packet-mark=game-pkt passthrough=no comment="MikroControl-Game"
 /ip firewall mangle add chain=forward packet-mark=no-mark action=mark-packet new-packet-mark=bulk-pkt passthrough=no comment="MikroControl-Game"
 
-/queue tree add name="MC-Total-DL" parent=bridge-lan max-limit=${dlLimit}M queue=${useCake ? 'cake-dl' : 'pcq-download-default'} comment="MikroControl-QoS"
+/queue tree add name="MC-Total-DL" parent=bridge-lan max-limit=${dlLimit}M queue=mc-sfq comment="MikroControl-QoS"
 /queue tree add name="MC-Game-DL" parent="MC-Total-DL" packet-mark=game-pkt priority=1 max-limit=${dlLimit}M queue=default comment="MikroControl-QoS"
-/queue tree add name="MC-Bulk-DL" parent="MC-Total-DL" packet-mark=bulk-pkt priority=8 max-limit=${(dlLimit * 0.85).clamp(1, 200).round()}M queue=${useCake ? 'cake-dl' : 'pcq-download-default'} comment="MikroControl-QoS"
+/queue tree add name="MC-Bulk-DL" parent="MC-Total-DL" packet-mark=bulk-pkt priority=8 max-limit=${(dlLimit * 0.85).clamp(1, 200).round()}M queue=mc-sfq comment="MikroControl-QoS"
 
-/queue tree add name="MC-Total-UL" parent=ether1 max-limit=${ulLimit}M queue=${useCake ? 'cake-ul' : 'pcq-upload-default'} comment="MikroControl-QoS"
+/queue tree add name="MC-Total-UL" parent=ether1 max-limit=${ulLimit}M queue=mc-sfq comment="MikroControl-QoS"
 /queue tree add name="MC-Game-UL" parent="MC-Total-UL" packet-mark=game-pkt priority=1 max-limit=${ulLimit}M queue=default comment="MikroControl-QoS"
-/queue tree add name="MC-Bulk-UL" parent="MC-Total-UL" packet-mark=bulk-pkt priority=8 max-limit=${(ulLimit * 0.85).clamp(1, 100).round()}M queue=${useCake ? 'cake-ul' : 'pcq-upload-default'} comment="MikroControl-QoS"
+/queue tree add name="MC-Bulk-UL" parent="MC-Total-UL" packet-mark=bulk-pkt priority=8 max-limit=${(ulLimit * 0.85).clamp(1, 100).round()}M queue=mc-sfq comment="MikroControl-QoS"
 ''';
     return runRouterScript(script);
   }
@@ -386,15 +441,11 @@ ${mode == 'failover' ? '''
   }
 }
 ''' : '''
-/routing table remove [find name="to-WAN1" or name="to-WAN2"]
-/routing table add name="to-WAN1" fib
-/routing table add name="to-WAN2" fib
-
 /ip firewall mangle add chain=prerouting in-interface=bridge-lan dst-address-list=!MC-LOCAL per-connection-classifier=both-addresses:2/0 action=mark-routing new-routing-mark=to-WAN1 passthrough=no comment="MikroControl-WAN"
 /ip firewall mangle add chain=prerouting in-interface=bridge-lan dst-address-list=!MC-LOCAL per-connection-classifier=both-addresses:2/1 action=mark-routing new-routing-mark=to-WAN2 passthrough=no comment="MikroControl-WAN"
 
-/ip route add dst-address=0.0.0.0/0 gateway=ether1 routing-table=to-WAN1 distance=1 comment="MikroControl-Route"
-/ip route add dst-address=0.0.0.0/0 gateway=ether2 routing-table=to-WAN2 distance=1 comment="MikroControl-Route"
+/ip route add dst-address=0.0.0.0/0 gateway=ether1 routing-mark=to-WAN1 distance=1 comment="MikroControl-Route"
+/ip route add dst-address=0.0.0.0/0 gateway=ether2 routing-mark=to-WAN2 distance=1 comment="MikroControl-Route"
 /ip route add dst-address=0.0.0.0/0 gateway=ether1 distance=1 comment="MikroControl-Route"
 /ip route add dst-address=0.0.0.0/0 gateway=ether2 distance=2 comment="MikroControl-Route"
 '''}
