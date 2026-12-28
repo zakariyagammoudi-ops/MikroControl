@@ -20,11 +20,12 @@ jobs:
           channel: 'stable'
       - name: Create Android Platform Files
         run: |
-          sed -i 's/name: mikro_control/name: mikrocontrol/g' pubspec.yaml
           flutter create . --project-name mikrocontrol --platforms=android --org com.mikrocontrol.app
-      - name: Allow HTTP Traffic to Local Router
+      - name: Configure Permissions, Desugaring & Local Traffic
         run: |
-          sed -i 's/<application/<application android:usesCleartextTraffic="true"/g' android/app/src/main/AndroidManifest.xml
+          sed -i 's/<application/<uses-permission android:name="android.permission.POST_NOTIFICATIONS"\/>\n    <application android:usesCleartextTraffic="true"/g' android/app/src/main/AndroidManifest.xml
+          sed -i 's/compileOptions {/compileOptions {\n        coreLibraryDesugaringEnabled true/g' android/app/build.gradle
+          sed -i 's/dependencies {/dependencies {\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.0.4"/g' android/app/build.gradle
       - name: Get Dependencies & Build APK
         run: |
           flutter pub get
@@ -32,5 +33,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: MikroControl-v2.1.0
+          name: MikroControl-v2.2.0
           path: build/app/outputs/flutter-apk/app-release.apk
