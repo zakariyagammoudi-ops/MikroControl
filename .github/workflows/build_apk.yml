@@ -19,13 +19,9 @@ jobs:
           flutter-version: '3.27.4'
           channel: 'stable'
       - name: Create Android Platform Files
-        run: |
-          flutter create . --project-name mikrocontrol --platforms=android --org com.mikrocontrol.app
-      - name: Configure Permissions, Desugaring & Local Traffic
-        run: |
-          sed -i 's/<application/<uses-permission android:name="android.permission.POST_NOTIFICATIONS"\/>\n    <application android:usesCleartextTraffic="true"/g' android/app/src/main/AndroidManifest.xml
-          sed -i 's/compileOptions {/compileOptions {\n        isCoreLibraryDesugaringEnabled = true/g' android/app/build.gradle.kts
-          echo 'dependencies { coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4") }' >> android/app/build.gradle.kts
+        run: flutter create . --project-name mikrocontrol --platforms=android --org com.mikrocontrol.app
+      - name: Allow HTTP Traffic to Local Router
+        run: sed -i 's/<application/<application android:usesCleartextTraffic="true"/g' android/app/src/main/AndroidManifest.xml
       - name: Get Dependencies & Build APK
         run: |
           flutter pub get
