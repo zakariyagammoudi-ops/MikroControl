@@ -42,7 +42,7 @@ class _ProDashboardState extends State<ProDashboard> {
   final domainCtrl = TextEditingController();
 
   Map<String, bool> apps = {'TikTok': false, 'YouTube': false, 'Facebook': false, 'Instagram': false, 'PUBG': false, 'Telegram': false};
-  RouterLiveStatus status = RouterLiveStatus(isConnected: false, wan1Up: false, wan2Up: false, pingMs: 0, jitterMs: 0, rxMbps: 0, txMbps: 0, statusMessage: 'جاري البحث التلقائي...');
+  RouterLiveStatus status = RouterLiveStatus(isConnected: false, wan1Up: false, wan2Up: false, pingMs: 0, jitterMs: 0, rxMbps: 0, txMbps: 0);
   List<ConnectedDevice> devs = [];
   List<String> logs = [];
   bool? _pW1, _pW2;
@@ -120,8 +120,8 @@ class _ProDashboardState extends State<ProDashboard> {
         backgroundColor: const Color(0xFF090E1A),
         title: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           const Text('MikroControl Pro', style: TextStyle(fontSize: 19, fontWeight: FontWeight.bold)),
-          Text(linked ? status.statusMessage : (status.statusMessage.isEmpty ? 'غير متصل' : status.statusMessage),
-              style: TextStyle(fontSize: 12, color: linked ? Colors.greenAccent : Colors.redAccent)),
+            Text(linked ? 'متصل فعلياً ($routerIp)' : 'غير متصل بالراوتر ($routerIp)', 
+                 style: TextStyle(fontSize: 12, color: linked ? Colors.greenAccent : Colors.redAccent)),
         ]),
         actions: [
           IconButton(icon: const Icon(Icons.refresh), onPressed: _refresh),
