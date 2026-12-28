@@ -1,10 +1,16 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'services/mikrotik_service.dart';
 
-void main() {
+final FlutterLocalNotificationsPlugin notificationsPlugin = FlutterLocalNotificationsPlugin();
+
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
+  await notificationsPlugin.initialize(const InitializationSettings(android: androidInit));
   runApp(const MikroControlApp());
 }
 
@@ -37,7 +43,7 @@ class MainDashboard extends StatefulWidget {
 }
 
 class _MainDashboardState extends State<MainDashboard> {
-  int _selectedIndex = 3;
+  int _selectedIndex = 0;
 
   String routerIp = '192.168.88.1';
   String routerUser = 'admin';
@@ -48,11 +54,8 @@ class _MainDashboardState extends State<MainDashboard> {
   int uploadMbps = 8;
   bool smallPacketsPriority = true;
   bool useCakeAlgorithm = true;
-  List<String> activeGames = ['PUBG Mobile', 'Free Fire', 'Call of Duty'];
 
   String wanMode = 'failover';
-  int wan1Ratio = 50;
-  int wan2Ratio = 50;
 
   Map<String, bool> blockedApps = {
     'TikTok': false,
@@ -67,12 +70,97 @@ class _MainDashboardState extends State<MainDashboard> {
   bool isOpenWifi = false;
   String wifiPassword = '';
 
+  // بيانات حية من الراوتر
+  RouterLiveStatus liveStatus = RouterLiveStatus(
+    isConnected: false,
+    wan1Up: false,
+    wan2Up: false,
+    pingMs: 0,
+    jitterMs: 0,
+    rxMbps: 0,
+    txMbps: 0,
+  );
+  List<ConnectedDevice> connectedDevices = [];
+  bool? _prevWan1Up;
+  bool? _prevWan2Up;
+  DateTime _lastJitterAlert = DateTime.fromMillisecondsSinceEpoch(0);
+  Timer? _liveTimer;
+
   bool isLoading = false;
 
   @override
   void initState() {
     super.initState();
-    _loadSavedSettings();
+    _requestNotificationPermission();
+    _loadSavedSettings().then((_) => _refreshLiveData());
+    _liveTimer = Timer.periodic(const Duration(seconds: 5), (_) => _refreshLiveData());
+  }
+
+  @override
+  void dispose() {
+    _liveTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _requestNotificationPermission() async {
+    final androidImpl = notificationsPlugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+    await androidImpl?.requestNotificationsPermission();
+  }
+
+  Future<void> _sendPhoneAlert(int id, String title, String body) async {
+    const details = NotificationDetails(
+      android: AndroidNotificationDetails(
+        'mikrocontrol_alerts',
+        'تنبيهات حالة الإنترنت',
+        importance: Importance.max,
+        priority: Priority.high,
+      ),
+    );
+    await notificationsPlugin.show(id, title, body, details);
+  }
+
+  Future<void> _refreshLiveData() async {
+    final status = await _service.fetchLiveStatus();
+    if (!mounted) return;
+
+    // إشعارات انقطاع وعودة الخطوط والتذبذب (في الوضع الحقيقي)
+    if (!isDemoMode && status.isConnected) {
+      if (_prevWan1Up != null && _prevWan1Up != status.wan1Up) {
+        await _sendPhoneAlert(
+          1,
+          status.wan1Up ? '✅ عاد الخط الرئيسي (WAN1)' : '⚠️ انقطاع الخط الرئيسي (WAN1)',
+          status.wan1Up
+              ? 'الخط الرئيسي عاد للعمل بشكل طبيعي.'
+              : 'توقف الخط الرئيسي عن العمل، تم التحويل للاحتياطي.',
+        );
+      }
+      if (_prevWan2Up != null && _prevWan2Up != status.wan2Up) {
+        await _sendPhoneAlert(
+          2,
+          status.wan2Up ? '✅ عاد الخط الاحتياطي (WAN2)' : '⚠️ انقطاع الخط الاحتياطي (WAN2)',
+          status.wan2Up ? 'الخط الاحتياطي جاهز للعمل.' : 'الخط الاحتياطي مفصول حالياً.',
+        );
+      }
+      if ((status.jitterMs > 45 || status.pingMs > 180) &&
+          DateTime.now().difference(_lastJitterAlert).inMinutes >= 2) {
+        _lastJitterAlert = DateTime.now();
+        await _sendPhoneAlert(
+          3,
+          '⚡ تنبيه: الإنترنت غير مستقر (تذبذب)',
+          'البنج الحالي ${status.pingMs}ms والتذبذب ${status.jitterMs}ms — يوجد تقطيع في الشبكة.',
+        );
+      }
+      _prevWan1Up = status.wan1Up;
+      _prevWan2Up = status.wan2Up;
+    }
+
+    final devs = await _service.fetchConnectedDevices();
+    if (!mounted) return;
+
+    setState(() {
+      liveStatus = status;
+      connectedDevices = devs;
+    });
   }
 
   Future<void> _loadSavedSettings() async {
@@ -89,8 +177,6 @@ class _MainDashboardState extends State<MainDashboard> {
       useCakeAlgorithm = prefs.getBool('useCakeAlgorithm') ?? true;
 
       wanMode = prefs.getString('wanMode') ?? 'failover';
-      wan1Ratio = prefs.getInt('wan1Ratio') ?? 50;
-      wan2Ratio = prefs.getInt('wan2Ratio') ?? 50;
 
       final savedApps = prefs.getString('blockedApps');
       if (savedApps != null) {
@@ -117,9 +203,6 @@ class _MainDashboardState extends State<MainDashboard> {
     await prefs.setBool('useCakeAlgorithm', useCakeAlgorithm);
 
     await prefs.setString('wanMode', wanMode);
-    await prefs.setInt('wan1Ratio', wan1Ratio);
-    await prefs.setInt('wan2Ratio', wan2Ratio);
-
     await prefs.setString('blockedApps', jsonEncode(blockedApps));
 
     await prefs.setString('wifiSsid', wifiSsid);
@@ -152,22 +235,25 @@ class _MainDashboardState extends State<MainDashboard> {
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              _getTitle(),
-              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
-            ),
+            Text(_getTitle(), style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
             Text(
               isDemoMode
-                  ? 'راوتر المنزل (وضع تجريبي) • 7.16.2'
-                  : 'متصل بالراوتر ($routerIp) • RouterOS v7',
-              style: const TextStyle(fontSize: 12, color: Colors.grey),
+                  ? 'وضع تجريبي (اضغط أيقونة الاتصال للربط بالراوتر)'
+                  : (liveStatus.isConnected ? 'متصل فعلياً ($routerIp) • RouterOS v7' : 'غير متصل بالراوتر ($routerIp)'),
+              style: TextStyle(
+                fontSize: 12,
+                color: isDemoMode ? Colors.amberAccent : (liveStatus.isConnected ? Colors.greenAccent : Colors.redAccent),
+              ),
             ),
           ],
         ),
         actions: [
           IconButton(
+            icon: const Icon(Icons.refresh, color: Colors.white70),
+            onPressed: _refreshLiveData,
+          ),
+          IconButton(
             icon: const Icon(Icons.settings_ethernet, color: Color(0xFF38BDF8)),
-            tooltip: 'إعدادات الاتصال بالراوتر',
             onPressed: _openRouterConnectionDialog,
           ),
         ],
@@ -196,11 +282,11 @@ class _MainDashboardState extends State<MainDashboard> {
   String _getTitle() {
     switch (_selectedIndex) {
       case 0:
-        return 'لوحة التحكم الرئيسية';
+        return 'مراقبة الخطين والأداء الحي';
       case 1:
-        return 'الأجهزة المتصلة والتصفح';
+        return 'الأجهزة المتصلة والجيجات';
       case 2:
-        return 'حظر التطبيقات والمواقع';
+        return 'حظر التطبيقات العام';
       case 3:
         return 'الألعاب والخطين';
       case 4:
@@ -223,26 +309,82 @@ class _MainDashboardState extends State<MainDashboard> {
       case 4:
         return _buildWifiTab();
       default:
-        return _buildGamingAndWanTab();
+        return _buildHomeTab();
     }
   }
 
   Widget _buildHomeTab() {
+    final notLinked = !isDemoMode && !liveStatus.isConnected;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        if (notLinked)
+          _card(
+            child: const Row(
+              children: [
+                Icon(Icons.warning_amber_rounded, color: Colors.redAccent, size: 30),
+                SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    'التطبيق غير متصل بالراوتر حالياً. تأكد من اتصالك بشبكة الراوتر وتفعيل /ip service enable www.',
+                    style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        if (notLinked) const SizedBox(height: 12),
         _card(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('حالة الاتصال والأداء', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+              const Text('حالة الخطين المباشرة (Real-Time)', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
               const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: _wanStatusTile(
+                      'الخط الرئيسي (WAN1)',
+                      notLinked ? false : liveStatus.wan1Up,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _wanStatusTile(
+                      'الخط الاحتياطي (WAN2)',
+                      notLinked ? false : liveStatus.wan2Up,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        _card(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('القياس الحي للبنج والاستقرار والسحب', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 14),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceAround,
                 children: [
-                  _statBox('البنج الحالي', '20 ms', Colors.greenAccent),
-                  _statBox('التحميل', '$downloadMbps Mbps', const Color(0xFF38BDF8)),
-                  _statBox('الرفع', '$uploadMbps Mbps', Colors.amberAccent),
+                  _statBox(
+                    'البنج الحقيقي',
+                    notLinked ? '--' : '${liveStatus.pingMs} ms',
+                    liveStatus.pingMs <= 60 ? Colors.greenAccent : Colors.orangeAccent,
+                  ),
+                  _statBox(
+                    'التذبذب (Jitter)',
+                    notLinked ? '--' : '${liveStatus.jitterMs} ms',
+                    liveStatus.jitterMs <= 25 ? Colors.greenAccent : Colors.redAccent,
+                  ),
+                  _statBox(
+                    'السحب الحي',
+                    notLinked ? '--' : '${liveStatus.rxMbps} Mbps',
+                    const Color(0xFF38BDF8),
+                  ),
                 ],
               ),
             ],
@@ -252,7 +394,7 @@ class _MainDashboardState extends State<MainDashboard> {
         _card(
           child: const ListTile(
             leading: Icon(Icons.lan, color: Color(0xFF38BDF8)),
-            title: Text('حالة منافذ الشبكة (LAN 3, 4, 5)'),
+            title: Text('حالة مخارج LAN (3, 4, 5)'),
             subtitle: Text('مدمجة في Bridge-LAN ومحمية من الفصل'),
             trailing: Icon(Icons.check_circle, color: Colors.greenAccent),
           ),
@@ -261,32 +403,180 @@ class _MainDashboardState extends State<MainDashboard> {
     );
   }
 
+  Widget _wanStatusTile(String title, bool isUp) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0A101D),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: isUp ? Colors.greenAccent.withOpacity(0.5) : Colors.redAccent.withOpacity(0.5)),
+      ),
+      child: Column(
+        children: [
+          Icon(isUp ? Icons.check_circle : Icons.cancel, color: isUp ? Colors.greenAccent : Colors.redAccent, size: 28),
+          const SizedBox(height: 6),
+          Text(title, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 4),
+          Text(isUp ? 'يعمل ومستقر' : 'متوقف / مفصول', style: TextStyle(fontSize: 12, color: isUp ? Colors.greenAccent : Colors.redAccent)),
+        ],
+      ),
+    );
+  }
+
   Widget _buildDevicesTab() {
-    final sampleDevices = [
-      {'name': 'iPhone - زكريا', 'ip': '192.168.88.12', 'site': 'PUBG Mobile (UDP)', 'speed': '1.2 Mbps'},
-      {'name': 'Samsung Galaxy', 'ip': '192.168.88.15', 'site': 'YouTube (googlevideo.com)', 'speed': '8.4 Mbps'},
-      {'name': 'PC - LAN Port 3', 'ip': '192.168.88.20', 'site': 'تصفح عام (HTTPS)', 'speed': '0.5 Mbps'},
-    ];
+    if (isDemoMode) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(24),
+          child: Text(
+            'أنت في الوضع التجريبي. اضغط على أيقونة الاتصال في الأعلى وأطفئ الوضع التجريبي لعرض الأجهزة الحقيقية المتصلة بالراوتر.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Colors.amberAccent, fontSize: 15),
+          ),
+        ),
+      );
+    }
+
+    if (connectedDevices.isEmpty) {
+      return const Center(child: Text('لا توجد أجهزة متصلة حالياً أو تعذر الاتصال بالراوتر'));
+    }
+
     return ListView.builder(
       padding: const EdgeInsets.all(16),
-      itemCount: sampleDevices.length,
+      itemCount: connectedDevices.length,
       itemBuilder: (context, i) {
-        final dev = sampleDevices[i];
+        final dev = connectedDevices[i];
         return Padding(
-          padding: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.only(bottom: 12),
           child: _card(
-            child: ListTile(
-              leading: const CircleAvatar(
-                backgroundColor: Color(0xFF1E293B),
-                child: Icon(Icons.smartphone, color: Color(0xFF38BDF8)),
-              ),
-              title: Text(dev['name']!, style: const TextStyle(fontWeight: FontWeight.bold)),
-              subtitle: Text('IP: ${dev['ip']} • يفتح الآن: ${dev['site']}'),
-              trailing: Text(dev['speed']!, style: const TextStyle(color: Color(0xFF38BDF8), fontWeight: FontWeight.bold)),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const CircleAvatar(
+                    backgroundColor: Color(0xFF1E293B),
+                    child: Icon(Icons.smartphone, color: Color(0xFF38BDF8)),
+                  ),
+                  title: Text(dev.name, style: const TextStyle(fontWeight: FontWeight.bold)),
+                  subtitle: Text('IP: ${dev.ip}\nالنشاط الحالي: ${dev.activeApp}'),
+                ),
+                const Divider(color: Colors.white12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        icon: const Icon(Icons.data_usage, size: 18, color: Color(0xFF38BDF8)),
+                        label: const Text('تحديد جيجات يومية', style: TextStyle(fontSize: 12)),
+                        onPressed: () => _openQuotaDialog(dev),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        icon: const Icon(Icons.block, size: 18, color: Colors.redAccent),
+                        label: const Text('حظر تطبيقات عليه', style: TextStyle(fontSize: 12, color: Colors.redAccent)),
+                        onPressed: () => _openDeviceAppBlockDialog(dev),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ),
           ),
         );
       },
+    );
+  }
+
+  void _openQuotaDialog(ConnectedDevice dev) {
+    int selectedGb = 2;
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFF131C2E),
+          title: Text('حصة البيانات اليومية لـ ${dev.name}'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('عند تجاوز هذه الجيجات تضعف سرعة الجهاز تلقائياً إلى 256k وتعود السرعة الكاملة الساعة 12:00 ليلاً:'),
+              const SizedBox(height: 16),
+              Text('$selectedGb GB يومياً', style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Color(0xFF38BDF8))),
+              Slider(
+                value: selectedGb.toDouble(),
+                min: 1,
+                max: 50,
+                divisions: 49,
+                onChanged: (v) => setDialogState(() => selectedGb = v.round()),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+            ElevatedButton(
+              onPressed: () async {
+                Navigator.pop(ctx);
+                setState(() => isLoading = true);
+                final ok = await _service.applyDeviceDailyQuota(
+                  targetIp: dev.ip,
+                  deviceName: dev.name,
+                  quotaGb: selectedGb,
+                );
+                setState(() => isLoading = false);
+                _showMsg(ok ? 'تم تحديد $selectedGb GB يومياً لـ ${dev.name}' : 'تعذر التطبيق على الراوتر', isError: !ok);
+              },
+              child: const Text('تفعيل الحصة'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openDeviceAppBlockDialog(ConnectedDevice dev) {
+    Map<String, bool> devBlocks = {
+      'TikTok': false,
+      'YouTube': false,
+      'Facebook': false,
+      'Instagram': false,
+      'PUBG': false,
+      'Telegram': false,
+    };
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFF131C2E),
+          title: Text('حظر تطبيقات على ${dev.name}'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: devBlocks.keys.map((app) {
+                return CheckboxListTile(
+                  title: Text(app),
+                  value: devBlocks[app],
+                  activeColor: Colors.redAccent,
+                  onChanged: (v) => setDialogState(() => devBlocks[app] = v ?? false),
+                );
+              }).toList(),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+            ElevatedButton(
+              onPressed: () async {
+                Navigator.pop(ctx);
+                setState(() => isLoading = true);
+                final ok = await _service.applyAppBlocking(devBlocks, targetIp: dev.ip);
+                setState(() => isLoading = false);
+                _showMsg(ok ? 'تم تطبيق الحظر المخصص على ${dev.name}' : 'تعذر التطبيق على الراوتر', isError: !ok);
+              },
+              child: const Text('تطبيق الحظر'),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -299,7 +589,7 @@ class _MainDashboardState extends State<MainDashboard> {
             padding: const EdgeInsets.only(bottom: 8),
             child: _card(
               child: SwitchListTile(
-                title: Text('حظر تطبيق $app', style: const TextStyle(fontWeight: FontWeight.bold)),
+                title: Text('حظر تطبيق $app عن كل الشبكة', style: const TextStyle(fontWeight: FontWeight.bold)),
                 subtitle: Text(blockedApps[app]! ? 'محظور عن جميع الأجهزة' : 'مسموح بالعمل'),
                 activeColor: Colors.redAccent,
                 value: blockedApps[app]!,
@@ -340,7 +630,7 @@ class _MainDashboardState extends State<MainDashboard> {
             labelColor: Color(0xFF38BDF8),
             unselectedLabelColor: Colors.grey,
             tabs: [
-              Tab(icon: Icon(Icons.sports_esports), text: 'تحسين بنج الألعاب'),
+              Tab(icon: Icon(Icons.sports_esports), text: 'تثبيت بنج الألعاب'),
               Tab(icon: Icon(Icons.call_split), text: 'دمج وفصل الخطين'),
             ],
           ),
@@ -354,13 +644,10 @@ class _MainDashboardState extends State<MainDashboard> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Text(
-                            'سرعة خط الإنترنت الحقيقية (لضبط Queue Tree)',
-                            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                          ),
+                          const Text('تثبيت البنج على 20ms (محاكاة استقرار ليبيانا)', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
                           const SizedBox(height: 6),
                           const Text(
-                            'مهم: أدخل سرعة اشتراكك الفعلية — يقوم التطبيق بضبط CAKE على 88% منها لتثبيت البنج على 20ms حتى أثناء Speedtest.',
+                            'يستخدم CAKE مع ack-filter لعزل الألعاب بالكامل عن التحميلات الثقيلة و Speedtest مهما صعدت السرعة أو نزلت.',
                             style: TextStyle(fontSize: 12, color: Colors.amberAccent),
                           ),
                           const SizedBox(height: 16),
@@ -412,7 +699,7 @@ class _MainDashboardState extends State<MainDashboard> {
                           ),
                           SwitchListTile(
                             contentPadding: EdgeInsets.zero,
-                            title: const Text('خوارزمية CAKE dual-host (v7) لمنع ارتفاع البنق'),
+                            title: const Text('خوارزمية CAKE المزدوجة لمنع ارتفاع البنق'),
                             value: useCakeAlgorithm,
                             activeColor: const Color(0xFF38BDF8),
                             onChanged: (val) async {
@@ -438,7 +725,6 @@ class _MainDashboardState extends State<MainDashboard> {
                                   uploadMbps: uploadMbps,
                                   prioritizeSmallPackets: smallPacketsPriority,
                                   useCake: useCakeAlgorithm,
-                                  selectedGames: activeGames,
                                 );
                                 setState(() => isLoading = false);
                                 _showMsg(ok ? 'تم حفظ الإعدادات وتثبيت البنج بنجاح!' : 'تعذر الاتصال بالراوتر', isError: !ok);
@@ -460,8 +746,8 @@ class _MainDashboardState extends State<MainDashboard> {
                           const Text('وضع عمل خطي الإنترنت (WAN1 & WAN2)', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
                           const SizedBox(height: 8),
                           RadioListTile<String>(
-                            title: const Text('التبديل التلقائي للاحتياطي (Failover 2000ms)'),
-                            subtitle: const Text('يتحول تلقائياً لـ WAN2 عند انقطاع الإنترنت أو وصول البنق 2000ms ويعود عند الاستقرار'),
+                            title: const Text('التبديل التلقائي للاحتياطي (WAN1 رئيسي / WAN2 احتياطي)'),
+                            subtitle: const Text('يحوّل تلقائياً لـ WAN2 عند انقطاع الإنترنت أو وصول البنق 2000ms ويعود عند الاستقرار'),
                             value: 'failover',
                             groupValue: wanMode,
                             activeColor: const Color(0xFF38BDF8),
@@ -472,7 +758,7 @@ class _MainDashboardState extends State<MainDashboard> {
                           ),
                           RadioListTile<String>(
                             title: const Text('دمج سرعة الخطين معاً (PCC Load Balancing)'),
-                            subtitle: const Text('يدمج الخطين مع حماية كاملة لمخارج LAN (3, 4, 5)'),
+                            subtitle: const Text('يدمج الخطين لمضاعفة السرعة مع ضمان عمل مخارج LAN (3, 4, 5)'),
                             value: 'merge',
                             groupValue: wanMode,
                             activeColor: const Color(0xFF38BDF8),
@@ -487,169 +773,38 @@ class _MainDashboardState extends State<MainDashboard> {
                             child: ElevatedButton.icon(
                               style: ElevatedButton.styleFrom(
                                 backgroundColor: const Color(0xFF0284C7),
-                                padding: const EdgeInsets.symmetric(vertical: 14),
-                              ),
-                              icon: const Icon(Icons.sync_alt),
-                              label: const Text('تطبيق إعدادات الخطوط وتشغيل مخارج LAN', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
-                              onPressed: () async {
-                                await _saveSettings();
-                                setState(() => isLoading = true);
-                                final ok = await _service.applyWanMode(
-                                  mode: wanMode,
-                                  wan1Weight: wan1Ratio,
-                                  wan2Weight: wan2Ratio,
-                                );
-                                setState(() => isLoading = false);
-                                _showMsg(ok ? 'تم تفعيل وضع الخطوط ومخارج LAN (3,4,5) بنجاح!' : 'تعذر الاتصال بالراوتر', isError: !ok);
-                              },
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+name: Build MikroControl APK
 
-  Widget _buildWifiTab() {
-    final ssidCtrl = TextEditingController(text: wifiSsid);
-    final passCtrl = TextEditingController(text: wifiPassword);
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
 
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        _card(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('إعدادات الشبكة اللاسلكية (Wi-Fi)', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-              const SizedBox(height: 12),
-              TextField(
-                controller: ssidCtrl,
-                decoration: const InputDecoration(labelText: 'اسم الشبكة (SSID)', border: OutlineInputBorder()),
-                onChanged: (v) => wifiSsid = v,
-              ),
-              const SizedBox(height: 12),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('شبكة مفتوحة بدون كلمة سر (Open Wi-Fi)'),
-                value: isOpenWifi,
-                activeColor: const Color(0xFF38BDF8),
-                onChanged: (val) async {
-                  setState(() => isOpenWifi = val);
-                  await _saveSettings();
-                },
-              ),
-              if (!isOpenWifi) ...[
-                const SizedBox(height: 8),
-                TextField(
-                  controller: passCtrl,
-                  decoration: const InputDecoration(labelText: 'كلمة مرور الواي فاي (8 أحرف على الأقل)', border: OutlineInputBorder()),
-                  onChanged: (v) => wifiPassword = v,
-                ),
-              ],
-              const SizedBox(height: 16),
-              SizedBox(
-                width: double.infinity,
-                child: ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF0284C7),
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                  ),
-                  icon: const Icon(Icons.wifi_protected_setup),
-                  label: const Text('حفظ وتطبيق إعدادات الواي فاي', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
-                  onPressed: () async {
-                    await _saveSettings();
-                    setState(() => isLoading = true);
-                    final ok = await _service.applyWifiSettings(
-                      ssid: wifiSsid,
-                      isOpenNetwork: isOpenWifi,
-                      password: wifiPassword,
-                    );
-                    setState(() => isLoading = false);
-                    _showMsg(ok ? 'تم تحديث إعدادات الواي فاي بنجاح!' : 'تعذر الاتصال بالراوتر', isError: !ok);
-                  },
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-
-  void _openRouterConnectionDialog() {
-    final ipCtrl = TextEditingController(text: routerIp);
-    final userCtrl = TextEditingController(text: routerUser);
-    final passCtrl = TextEditingController(text: routerPass);
-
-    showDialog(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          backgroundColor: const Color(0xFF131C2E),
-          title: const Text('بيانات الاتصال براوتر MikroTik'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                SwitchListTile(
-                  title: const Text('الوضع التجريبي (Demo)'),
-                  value: isDemoMode,
-                  onChanged: (v) => setDialogState(() => isDemoMode = v),
-                ),
-                TextField(controller: ipCtrl, decoration: const InputDecoration(labelText: 'IP الراوتر (مثلاً 192.168.88.1)')),
-                TextField(controller: userCtrl, decoration: const InputDecoration(labelText: 'اسم المستخدم (admin)')),
-                TextField(controller: passCtrl, obscureText: true, decoration: const InputDecoration(labelText: 'كلمة المرور')),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
-            ElevatedButton(
-              onPressed: () async {
-                setState(() {
-                  routerIp = ipCtrl.text.trim();
-                  routerUser = userCtrl.text.trim();
-                  routerPass = passCtrl.text;
-                });
-                await _saveSettings();
-                if (mounted) Navigator.pop(ctx);
-                _showMsg('تم حفظ بيانات الراوتر بنجاح');
-              },
-              child: const Text('حفظ'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _card({required Widget child}) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFF131C2E),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Colors.white10),
-      ),
-      child: child,
-    );
-  }
-
-  Widget _statBox(String label, String val, Color color) {
-    return Column(
-      children: [
-        Text(val, style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: color)),
-        const SizedBox(height: 4),
-        Text(label, style: const TextStyle(fontSize: 12, color: Colors.grey)),
-      ],
-    );
-  }
-}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.27.4'
+          channel: 'stable'
+      - name: Create Android Platform Files
+        run: |
+          flutter create . --project-name mikrocontrol --platforms=android --org com.mikrocontrol.app
+      - name: Configure Permissions & Local Traffic
+        run: |
+          sed -i 's/<application/<uses-permission android:name="android.permission.POST_NOTIFICATIONS"\/>\n    <application android:usesCleartextTraffic="true"/g' android/app/src/main/AndroidManifest.xml
+      - name: Get Dependencies & Build APK
+        run: |
+          flutter pub get
+          flutter build apk --release
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MikroControl-v2.2.0
+          path: build/app/outputs/flutter-apk/app-release.apk
